@@ -1,0 +1,967 @@
+name: Bootstrap Repo
+on:
+  workflow_dispatch: {}
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate project files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p infra/db/init services/api/app services/simulator services/forecast dashboard/src .github/workflows
+          # .gitignore
+          cat > .gitignore <<'EOF'
+          node_modules
+          dist
+          .DS_Store
+          .env
+          __pycache__/
+          .venv/
+          EOF
+
+          # infra/docker-compose.yml
+          cat > infra/docker-compose.yml <<'EOF'
+          version: "3.9"
+          services:
+            db:
+              image: postgres:16-alpine
+              environment:
+                POSTGRES_DB: tourpulse
+                POSTGRES_USER: tp
+                POSTGRES_PASSWORD: tp123
+              ports: ["5432:5432"]
+              volumes:
+                - ./db/init:/docker-entrypoint-initdb.d
+              healthcheck:
+                test: ["CMD-SHELL", "pg_isready -U tp -d tourpulse"]
+                interval: 5s
+                timeout: 5s
+                retries: 10
+
+            api:
+              build: ../services/api
+              environment:
+                DB_URL: postgres://tp:tp123@db:5432/tourpulse
+                PORT: 8000
+                CORS_ORIGINS: http://localhost:5173
+              ports: ["8000:8000"]
+              depends_on:
+                db:
+                  condition: service_healthy
+
+            simulator:
+              build: ../services/simulator
+              environment:
+                DB_URL: postgres://tp:tp123@db:5432/tourpulse
+              depends_on:
+                db:
+                  condition: service_healthy
+
+            forecast:
+              build: ../services/forecast
+              environment:
+                DB_URL: postgres://tp:tp123@db:5432/tourpulse
+              depends_on:
+                db:
+                  condition: service_healthy
+
+            dashboard:
+              build:
+                context: ../dashboard
+                dockerfile: Dockerfile
+              environment:
+                VITE_API_URL: http://localhost:8000
+              ports: ["5173:80"]
+              depends_on:
+                - api
+          EOF
+
+          # infra/db/init/001_schema.sql
+          cat > infra/db/init/001_schema.sql <<'EOF'
+          CREATE TABLE IF NOT EXISTS poi (
+            id SERIAL PRIMARY KEY,
+            name TEXT NOT NULL,
+            category TEXT,
+            latitude DOUBLE PRECISION NOT NULL,
+            longitude DOUBLE PRECISION NOT NULL,
+            capacity INTEGER DEFAULT 1000,
+            open_hours JSONB DEFAULT '{}'::jsonb
+          );
+
+          CREATE TABLE IF NOT EXISTS tile_count (
+            id BIGSERIAL PRIMARY KEY,
+            ts TIMESTAMPTZ NOT NULL DEFAULT now(),
+            z SMALLINT NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL,
+            source TEXT NOT NULL DEFAULT 'sim',
+            count INTEGER NOT NULL,
+            quality SMALLINT DEFAULT 1
+          );
+          CREATE INDEX IF NOT EXISTS idx_tile_count_tile_time ON tile_count (z,x,y,ts DESC);
+
+          CREATE TABLE IF NOT EXISTS poi_waittime (
+            id BIGSERIAL PRIMARY KEY,
+            ts TIMESTAMPTZ NOT NULL DEFAULT now(),
+            poi_id INTEGER REFERENCES poi(id) ON DELETE CASCADE,
+            wait_min INTEGER NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_poi_waittime ON poi_waittime (poi_id, ts DESC);
+
+          CREATE TABLE IF NOT EXISTS offers (
+            id BIGSERIAL PRIMARY KEY,
+            vendor_name TEXT NOT NULL,
+            poi_id INTEGER REFERENCES poi(id) ON DELETE SET NULL,
+            starts_at TIMESTAMPTZ NOT NULL,
+            ends_at TIMESTAMPTZ NOT NULL,
+            title TEXT NOT NULL,
+            terms TEXT,
+            max_redemptions INTEGER DEFAULT 100
+          );
+
+          CREATE TABLE IF NOT EXISTS alerts (
+            id BIGSERIAL PRIMARY KEY,
+            type TEXT NOT NULL,
+            latitude DOUBLE PRECISION NOT NULL,
+            longitude DOUBLE PRECISION NOT NULL,
+            radius_m INTEGER DEFAULT 300,
+            starts_at TIMESTAMPTZ NOT NULL,
+            ends_at TIMESTAMPTZ NOT NULL,
+            severity TEXT DEFAULT 'info',
+            status TEXT DEFAULT 'active',
+            message TEXT DEFAULT ''
+          );
+
+          CREATE TABLE IF NOT EXISTS help_center (
+            id SERIAL PRIMARY KEY,
+            name TEXT NOT NULL,
+            phone TEXT,
+            type TEXT DEFAULT 'police',
+            latitude DOUBLE PRECISION NOT NULL,
+            longitude DOUBLE PRECISION NOT NULL
+          );
+
+          CREATE TABLE IF NOT EXISTS tile_forecast (
+            id BIGSERIAL PRIMARY KEY,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            target_ts TIMESTAMPTZ NOT NULL,
+            z SMALLINT NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL,
+            count_pred INTEGER NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_tile_forecast ON tile_forecast(z,x,y,target_ts);
+
+          CREATE TABLE IF NOT EXISTS poi_best_time (
+            id BIGSERIAL PRIMARY KEY,
+            poi_id INTEGER REFERENCES poi(id) ON DELETE CASCADE,
+            start_ts TIMESTAMPTZ NOT NULL,
+            end_ts TIMESTAMPTZ NOT NULL,
+            avg_wait_min INTEGER NOT NULL,
+            confidence REAL DEFAULT 0.7
+          );
+          CREATE INDEX IF NOT EXISTS idx_poi_best_time ON poi_best_time (poi_id, start_ts);
+
+          INSERT INTO poi (name, category, latitude, longitude, capacity) VALUES
+          ('Heritage Fort','heritage',12.9698,77.6040,3000),
+          ('City Museum','museum',12.9756,77.5920,1500),
+          ('Night Market','market',12.9666,77.5800,2500),
+          ('Lakefront','nature',12.9600,77.6100,2000),
+          ('Temple Hill','religious',12.9550,77.5980,2200),
+          ('Sky Viewpoint','viewpoint',12.9830,77.6200,1200)
+          ON CONFLICT DO NOTHING;
+
+          INSERT INTO help_center (name, phone, type, latitude, longitude) VALUES
+          ('Tourist Help Desk Central','100','tourist_help',12.9712,77.5950),
+          ('City Police Station','112','police',12.9650,77.6000),
+          ('General Hospital','108','hospital',12.9750,77.5850);
+          EOF
+
+          # services/api/requirements.txt
+          cat > services/api/requirements.txt <<'EOF'
+          fastapi==0.115.0
+          uvicorn[standard]==0.30.6
+          asyncpg==0.29.0
+          python-dotenv==1.0.1
+          EOF
+
+          # services/api/app/tiles.py
+          cat > services/api/app/tiles.py <<'EOF'
+          import math
+          PI = math.pi
+          def lonlat_to_tile(lon: float, lat: float, z: int):
+              x = int(((lon + 180.0) / 360.0) * (2**z))
+              y = int((1 - math.log(math.tan(math.radians(lat)) + 1 / math.cos(math.radians(lat))) / PI) / 2 * (2**z))
+              return x, y
+          def tile_bounds(x: int, y: int, z: int):
+              n = 2**z
+              lon1 = x / n * 360.0 - 180.0
+              lon2 = (x + 1) / n * 360.0 - 180.0
+              lat1 = math.degrees(math.atan(math.sinh(PI * (1 - 2 * y / n))))
+              lat2 = math.degrees(math.atan(math.sinh(PI * (1 - 2 * (y + 1) / n))))
+              return lon1, lat2, lon2, lat1
+          def tile_center(x: int, y: int, z: int):
+              lon1, minLat, lon2, maxLat = tile_bounds(x, y, z)
+              return (minLat + maxLat) / 2, (lon1 + lon2) / 2
+          EOF
+
+          # services/api/app/main.py
+          cat > services/api/app/main.py <<'EOF'
+          import os
+          from datetime import datetime, timedelta, timezone
+          import asyncpg
+          from fastapi import FastAPI, HTTPException
+          from fastapi.middleware.cors import CORSMiddleware
+          from pydantic import BaseModel
+          from .tiles import lonlat_to_tile, tile_center
+
+          DB_URL = os.getenv("DB_URL", "postgres://tp:tp123@localhost:5432/tourpulse")
+          CORS = os.getenv("CORS_ORIGINS", "*").split(",")
+
+          app = FastAPI(title="TourPulse API", version="1.0")
+          app.add_middleware(
+              CORSMiddleware,
+              allow_origins=CORS,
+              allow_credentials=True,
+              allow_methods=["*"],
+              allow_headers=["*"],
+          )
+
+          pool: asyncpg.pool.Pool = None
+
+          @app.on_event("startup")
+          async def startup():
+              global pool
+              pool = await asyncpg.create_pool(DB_URL, min_size=1, max_size=6)
+
+          @app.on_event("shutdown")
+          async def shutdown():
+              await pool.close()
+
+          @app.get("/health")
+          async def health(): return {"ok": True}
+
+          @app.get("/pois")
+          async def pois(withBest: int = 1):
+              async with pool.acquire() as conn:
+                  rows = await conn.fetch("SELECT id,name,category,latitude,longitude,capacity FROM poi")
+                  data = [dict(r) for r in rows]
+                  # latest waits
+                  rows3 = await conn.fetch("""
+                      SELECT DISTINCT ON (poi_id) poi_id, wait_min, ts
+                      FROM poi_waittime ORDER BY poi_id, ts DESC
+                  """)
+                  latest_wait = {r["poi_id"]: {"wait_min": r["wait_min"], "ts": r["ts"]} for r in rows3}
+                  for p in data: p["latest_wait"] = latest_wait.get(p["id"])
+                  if withBest:
+                      now = datetime.now(timezone.utc)
+                      rows2 = await conn.fetch("""
+                        SELECT poi_id, start_ts, end_ts, avg_wait_min, confidence
+                        FROM poi_best_time
+                        WHERE start_ts >= $1 AND start_ts <= $2
+                      """, now, now + timedelta(hours=12))
+                      best_by = {}
+                      for r in rows2: best_by.setdefault(r["poi_id"], []).append(dict(r))
+                      for p in data:
+                          p["best_times"] = sorted(best_by.get(p["id"], []), key=lambda x: x["start_ts"])[:2]
+                  return data
+
+          @app.get("/offers")
+          async def offers():
+              async with pool.acquire() as conn:
+                  rows = await conn.fetch("""
+                      SELECT id,vendor_name,poi_id,starts_at,ends_at,title,terms,max_redemptions
+                      FROM offers
+                      WHERE starts_at <= now() AND ends_at >= now()
+                      ORDER BY ends_at ASC
+                  """)
+              return [dict(r) for r in rows]
+
+          @app.get("/alerts")
+          async def get_alerts():
+              async with pool.acquire() as conn:
+                  rows = await conn.fetch("""
+                      SELECT id,type,latitude,longitude,radius_m,starts_at,ends_at,severity,status,message
+                      FROM alerts
+                      WHERE status='active' AND starts_at <= now() AND ends_at >= now()
+                      ORDER BY starts_at DESC
+                  """)
+              return [dict(r) for r in rows]
+
+          class AlertIn(BaseModel):
+              type: str
+              latitude: float
+              longitude: float
+              radius_m: int = 300
+              starts_at: datetime
+              ends_at: datetime
+              severity: str = "info"
+              message: str = ""
+
+          @app.post("/alerts")
+          async def create_alert(a: AlertIn):
+              async with pool.acquire() as conn:
+                  rid = await conn.fetchval("""
+                      INSERT INTO alerts (type,latitude,longitude,radius_m,starts_at,ends_at,severity,status,message)
+                      VALUES ($1,$2,$3,$4,$5,$6,$7,'active',$8) RETURNING id
+                  """, a.type, a.latitude, a.longitude, a.radius_m, a.starts_at, a.ends_at, a.severity, a.message)
+              return {"id": rid}
+
+          @app.patch("/alerts/{alert_id}/status/{status}")
+          async def set_alert_status(alert_id: int, status: str):
+              if status not in ["active","resolved","cancelled"]:
+                  raise HTTPException(400, "invalid status")
+              async with pool.acquire() as conn:
+                  await conn.execute("UPDATE alerts SET status=$1 WHERE id=$2", status, alert_id)
+              return {"ok": True}
+
+          @app.get("/heatmap")
+          async def heatmap(bounds: str, zoom: int = 16, windowMin: int = 10, format: str = "geojson"):
+              minLng, minLat, maxLng, maxLat = map(float, bounds.split(","))
+              x1, y1 = lonlat_to_tile(minLng, maxLat, zoom)
+              x2, y2 = lonlat_to_tile(maxLng, minLat, zoom)
+              xMin, xMax = min(x1, x2), max(x1, x2)
+              yMin, yMax = min(y1, y2), max(y1, y2)
+              async with pool.acquire() as conn:
+                  rows = await conn.fetch("""
+                    SELECT z,x,y, SUM(count)::int AS density
+                    FROM tile_count
+                    WHERE z=$1 AND x BETWEEN $2 AND $3 AND y BETWEEN $4 AND $5
+                      AND ts >= now() - ($6 || ' minutes')::interval
+                    GROUP BY z,x,y
+                  """, zoom, xMin, xMax, yMin, yMax, windowMin)
+              if format == "points":
+                  points = []
+                  for r in rows:
+                      lat, lng = tile_center(r["x"], r["y"], r["z"])
+                      points.append({"latitude": lat, "longitude": lng, "weight": r["density"]})
+                  return {"points": points}
+              features = []
+              for r in rows:
+                  lat, lng = tile_center(r["x"], r["y"], r["z"])
+                  features.append({"type":"Feature","geometry":{"type":"Point","coordinates":[lng,lat]},
+                                   "properties":{"density": r["density"], "x": r["x"], "y": r["y"], "z": r["z"]}})
+              return {"type":"FeatureCollection","features":features}
+
+          @app.get("/heatmap/forecast")
+          async def heatmap_forecast(bounds: str, zoom: int = 16, h: int = 2, format: str = "geojson"):
+              minLng, minLat, maxLng, maxLat = map(float, bounds.split(","))
+              x1, y1 = lonlat_to_tile(minLng, maxLat, zoom)
+              x2, y2 = lonlat_to_tile(maxLng, minLat, zoom)
+              xMin, xMax = min(x1, x2), max(x1, x2)
+              yMin, yMax = min(y1, y2), max(y1, y2)
+              target = datetime.now(timezone.utc) + timedelta(hours=h)
+              async with pool.acquire() as conn:
+                  rows = await conn.fetch("""
+                    SELECT z,x,y, SUM(count_pred)::int AS density
+                    FROM tile_forecast
+                    WHERE z=$1 AND x BETWEEN $2 AND $3 AND y BETWEEN $4 AND $5
+                      AND target_ts >= $6 AND target_ts < $6 + interval '1 hour'
+                    GROUP BY z,x,y
+                  """, zoom, xMin, xMax, yMin, yMax, target)
+              features = []
+              for r in rows:
+                  lat, lng = tile_center(r["x"], r["y"], r["z"])
+                  features.append({"type":"Feature","geometry":{"type":"Point","coordinates":[lng,lat]},
+                                   "properties":{"density": r["density"]}})
+              if format == "geojson":
+                  return {"type":"FeatureCollection","features":features}
+              return {"points":[{"latitude": f["geometry"]["coordinates"][1], "longitude": f["geometry"]["coordinates"][0], "weight": f["properties"]["density"]} for f in features]}
+
+          @app.get("/sos/nearest")
+          async def sos(lat: float, lng: float, k: int = 3):
+              q = """
+              SELECT id,name,phone,type,latitude,longitude,
+                (6371 * acos(
+                   cos(radians($1)) * cos(radians(latitude)) *
+                   cos(radians(longitude) - radians($2)) +
+                   sin(radians($1)) * sin(radians(latitude))
+                )) AS dist_km
+              FROM help_center
+              ORDER BY dist_km ASC
+              LIMIT $3
+              """
+              async with pool.acquire() as conn:
+                  rows = await conn.fetch(q, lat, lng, k)
+              return [dict(r) for r in rows]
+          EOF
+
+          # services/api/Dockerfile
+          cat > services/api/Dockerfile <<'EOF'
+          FROM python:3.11-slim
+          WORKDIR /app
+          COPY requirements.txt .
+          RUN pip install --no-cache-dir -r requirements.txt
+          COPY app ./app
+          ENV PORT=8000
+          CMD uvicorn app.main:app --host 0.0.0.0 --port ${PORT}
+          EOF
+
+          # services/simulator/requirements.txt
+          cat > services/simulator/requirements.txt <<'EOF'
+          psycopg2-binary==2.9.9
+          python-dotenv==1.0.1
+          EOF
+
+          # services/simulator/sim.py
+          cat > services/simulator/sim.py <<'EOF'
+          import os, time, math, random
+          from datetime import datetime, timezone
+          import psycopg2
+          from psycopg2.extras import execute_values
+
+          DB_URL = os.getenv("DB_URL", "postgres://tp:tp123@localhost:5432/tourpulse")
+
+          def lonlat_to_tile(lon, lat, z):
+              x = int(((lon + 180.0) / 360.0) * (2**z))
+              y = int((1 - math.log(math.tan(math.radians(lat)) + 1 / math.cos(math.radians(lat))) / math.pi) / 2 * (2**z))
+              return x, y
+
+          def gaussian(x, mu, sigma): return math.exp(-((x-mu)**2)/(2*sigma*sigma))
+
+          def time_of_day_mult(dt: datetime):
+              h = dt.hour
+              p1 = gaussian(h, 11, 2.4); p2 = gaussian(h, 18, 2.6)
+              return 0.5 + 1.1 * (p1 + p2)
+
+          def main():
+              conn = psycopg2.connect(DB_URL); conn.autocommit = True; cur = conn.cursor()
+              Z = 16
+              cur.execute("""
+                INSERT INTO offers (vendor_name, poi_id, starts_at, ends_at, title, terms, max_redemptions)
+                SELECT 'Cafe Breeze', id, now(), now()+interval '2 hour', '15% off off-peak','Show app',200
+                FROM poi ON CONFLICT DO NOTHING;
+              """)
+              while True:
+                now = datetime.now(timezone.utc)
+                cur.execute("SELECT id, latitude, longitude, capacity FROM poi")
+                pois = cur.fetchall()
+                rows = []
+                for (pid, lat, lon, cap) in pois:
+                  base = max(50, cap * time_of_day_mult(now) * (0.3 + random.random() * 0.5))
+                  cx, cy = lonlat_to_tile(lon, lat, Z)
+                  radius = 6
+                  for dx in range(-radius, radius+1):
+                    for dy in range(-radius, radius+1):
+                      dist = math.sqrt(dx*dx + dy*dy)
+                      w = gaussian(dist, 0, 2.5)
+                      jitter = 0.7 + random.random()*0.6
+                      count = int((base*w*jitter)/(radius*3))
+                      if count>0: rows.append((now, Z, cx+dx, cy+dy, count))
+                  wait = int((base / cap) * 40 + random.random()*10)
+                  cur.execute("INSERT INTO poi_waittime (poi_id, wait_min) VALUES (%s,%s)", (pid, wait))
+                if rows:
+                  execute_values(cur, "INSERT INTO tile_count (ts,z,x,y,count) VALUES %s", rows)
+                time.sleep(8)
+
+          if __name__ == "__main__": main()
+          EOF
+
+          # services/simulator/Dockerfile
+          cat > services/simulator/Dockerfile <<'EOF'
+          FROM python:3.11-slim
+          WORKDIR /app
+          COPY requirements.txt .
+          RUN pip install --no-cache-dir -r requirements.txt
+          COPY sim.py .
+          CMD ["python","sim.py"]
+          EOF
+
+          # services/forecast/requirements.txt
+          cat > services/forecast/requirements.txt <<'EOF'
+          psycopg2-binary==2.9.9
+          pandas==2.2.2
+          python-dotenv==1.0.1
+          EOF
+
+          # services/forecast/worker.py
+          cat > services/forecast/worker.py <<'EOF'
+          import os, time
+          from datetime import datetime, timedelta, timezone
+          import pandas as pd
+          import psycopg2
+          from psycopg2.extras import execute_values
+          DB_URL = os.getenv("DB_URL", "postgres://tp:tp123@localhost:5432/tourpulse")
+
+          def compute_tile_forecast(conn):
+              cur = conn.cursor()
+              cur.execute("SELECT ts,z,x,y,count FROM tile_count WHERE ts >= now()-interval '14 days'")
+              rows = cur.fetchall()
+              if not rows: return
+              df = pd.DataFrame(rows, columns=["ts","z","x","y","count"])
+              df["how"] = df["ts"].dt.dayofweek*24 + df["ts"].dt.hour
+              preds = []
+              now = datetime.now(timezone.utc)
+              for (z,x,y), g in df.groupby(["z","x","y"]):
+                  prof = g.groupby("how")["count"].mean()
+                  default = g["count"].mean()
+                  for h in [2,3,4,5,6,7,8]:
+                      tgt = now + timedelta(hours=h)
+                      how = tgt.weekday()*24 + tgt.hour
+                      pred = int(max(0, prof.get(how, default)))
+                      preds.append((tgt, z, x, y, pred))
+              cur.execute("DELETE FROM tile_forecast WHERE target_ts >= now() AND target_ts < now()+interval '9 hours'")
+              execute_values(cur, "INSERT INTO tile_forecast (target_ts,z,x,y,count_pred) VALUES %s", preds)
+              conn.commit()
+
+          def compute_poi_best_times(conn):
+              cur = conn.cursor()
+              cur.execute("SELECT poi_id, ts, wait_min FROM poi_waittime WHERE ts >= now()-interval '14 days'")
+              rows = cur.fetchall()
+              if not rows: return
+              df = pd.DataFrame(rows, columns=["poi_id","ts","wait_min"])
+              df["how"] = df["ts"].dt.dayofweek*24 + df["ts"].dt.hour
+              out_rows = []
+              now = datetime.now(timezone.utc)
+              horizon = [now + timedelta(hours=h) for h in range(1, 13)]
+              for pid, g in df.groupby("poi_id"):
+                  prof = g.groupby("how")["wait_min"].mean()
+                  default = g["wait_min"].mean()
+                  forecasts = [(ts, float(prof.get(ts.weekday()*24 + ts.hour, default))) for ts in horizon]
+                  vals = [p for _,p in forecasts]
+                  thresh = pd.Series(vals).quantile(0.3)
+                  for ts, pred in forecasts:
+                      if pred <= thresh:
+                          out_rows.append((pid, ts, ts+timedelta(hours=1), int(pred), 0.7))
+              cur.execute("DELETE FROM poi_best_time WHERE start_ts >= now()")
+              if out_rows: execute_values(cur,
+                  "INSERT INTO poi_best_time (poi_id,start_ts,end_ts,avg_wait_min,confidence) VALUES %s", out_rows)
+              conn.commit()
+
+          def main():
+              conn = psycopg2.connect(DB_URL)
+              while True:
+                  try:
+                      compute_tile_forecast(conn)
+                      compute_poi_best_times(conn)
+                      time.sleep(900)
+                  except Exception as e:
+                      print("Forecast error:", e); time.sleep(30)
+          if __name__ == "__main__": main()
+          EOF
+
+          # services/forecast/Dockerfile
+          cat > services/forecast/Dockerfile <<'EOF'
+          FROM python:3.11-slim
+          WORKDIR /app
+          COPY requirements.txt .
+          RUN pip install --no-cache-dir -r requirements.txt
+          COPY worker.py .
+          CMD ["python","worker.py"]
+          EOF
+
+          # dashboard/package.json
+          cat > dashboard/package.json <<'EOF'
+          {
+            "name": "tourpulse-dashboard",
+            "private": true,
+            "scripts": { "dev": "vite", "build": "vite build" },
+            "dependencies": { "maplibre-gl": "^3.6.2", "react": "^18.2.0", "react-dom": "^18.2.0" },
+            "devDependencies": { "typescript": "^5.5.4", "vite": "^5.4.2", "@vitejs/plugin-react": "^4.3.1" }
+          }
+          EOF
+
+          # dashboard/vite.config.ts
+          cat > dashboard/vite.config.ts <<'EOF'
+          import { defineConfig } from 'vite'
+          import react from '@vitejs/plugin-react'
+          export default defineConfig({ plugins:[react()], server:{ port:5173 }, define:{ 'process.env': {} } })
+          EOF
+
+          # dashboard/index.html
+          cat > dashboard/index.html <<'EOF'
+          <!doctype html>
+          <html>
+            <head>
+              <meta charset="UTF-8" />
+              <meta name="viewport" content="width=device-width, initial-scale=1" />
+              <title>TourPulse • SIH PS-20005</title>
+              <link rel="stylesheet" href="/src/styles.css" />
+            </head>
+            <body>
+              <div id="root"></div>
+              <script type="module" src="/src/App.tsx"></script>
+            </body>
+          </html>
+          EOF
+
+          # dashboard/src/styles.css
+          cat > dashboard/src/styles.css <<'EOF'
+          :root{ --blue:#0D2149; --teal:#1AB6B9; --yellow:#FFC857; --coral:#FF6B6B; --bg:#0b1220; }
+          *{box-sizing:border-box}
+          body{margin:0; font-family:Inter,system-ui,Arial; background:#0b1220; color:#e9f0ff;}
+          .header{display:flex; align-items:center; gap:12px; padding:12px 16px; background:var(--blue); color:#fff; position:sticky; top:0; z-index:10;}
+          .brand{font-weight:700; letter-spacing:.5px}
+          .layout{display:grid; grid-template-columns: 320px 1fr; min-height:calc(100vh - 56px);}
+          @media (max-width: 900px){ .layout{grid-template-columns:1fr;} .sidebar{order:2} .map{order:1; height:60vh }}
+          .sidebar{padding:12px; background:#0f1830; border-right:1px solid rgba(255,255,255,.08)}
+          .card{background:#122042; border:1px solid rgba(255,255,255,.08); border-radius:10px; padding:12px; margin-bottom:12px;}
+          .label{font-size:12px; opacity:.8}
+          button,select,input{background:#162750; color:#e9f0ff; border:1px solid rgba(255,255,255,.2); border-radius:8px; padding:8px 10px;}
+          button.primary{background:var(--teal); color:#062; font-weight:700; border:none}
+          .table{width:100%; border-collapse:collapse}
+          .table td,.table th{border-bottom:1px solid rgba(255,255,255,.08); padding:6px 4px; font-size:14px}
+          .kpis{display:grid; grid-template-columns:1fr 1fr; gap:8px}
+          .kpi{background:#13244a; padding:10px; border-radius:8px; text-align:center}
+          EOF
+
+          # dashboard/src/api.ts
+          cat > dashboard/src/api.ts <<'EOF'
+          const API = (import.meta as any).env.VITE_API_URL || 'http://localhost:8000';
+          export async function getHeat(bounds:string, h:number|null){
+            const url = h && h > 0
+              ? `${API}/heatmap/forecast?bounds=${bounds}&zoom=16&h=${h}&format=geojson`
+              : `${API}/heatmap?bounds=${bounds}&zoom=16&windowMin=10&format=geojson`;
+            const res = await fetch(url); return res.json();
+          }
+          export async function getPOIs(){ return fetch(`${API}/pois?withBest=1`).then(r=>r.json()); }
+          export async function getAlerts(){ return fetch(`${API}/alerts`).then(r=>r.json()); }
+          export async function postAlert(payload:any){
+            return fetch(`${API}/alerts`,{method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)}).then(r=>r.json());
+          }
+          EOF
+
+          # dashboard/src/MapView.tsx
+          cat > dashboard/src/MapView.tsx <<'EOF'
+          import React, { useEffect, useRef } from 'react';
+          import maplibregl, { Map } from 'maplibre-gl';
+          import 'maplibre-gl/dist/maplibre-gl.css';
+
+          type Props = { geojson:any; alerts:any[]; onBoundsChange:(b:string)=>void; onMapClick?:(lat:number,lng:number)=>void };
+
+          export default function MapView({ geojson, alerts, onBoundsChange, onMapClick }: Props){
+            const mapRef = useRef<Map|null>(null);
+            const containerRef = useRef<HTMLDivElement>(null);
+            useEffect(() => {
+              if (mapRef.current) return;
+              const m = new maplibregl.Map({
+                container: containerRef.current!,
+                style: { version:8, sources:{ osm:{ type:'raster', tiles:['https://a.tile.openstreetmap.org/{z}/{x}/{y}.png'], tileSize:256 } }, layers:[{id:'osm',type:'raster',source:'osm'}]},
+                center: [77.5946, 12.9716], zoom: 12
+              });
+              m.addControl(new maplibregl.NavigationControl({showCompass:false}));
+              m.on('moveend', () => { const b = m.getBounds(); onBoundsChange(`${b.getWest()},${b.getSouth()},${b.getEast()},${b.getNorth()}`); });
+              m.on('click', (e) => onMapClick && onMapClick(e.lngLat.lat, e.lngLat.lng));
+              mapRef.current = m; return () => m.remove();
+            }, []);
+            useEffect(() => {
+              const m = mapRef.current; if (!m || !geojson) return;
+              if (!m.getSource('heat')) {
+                m.addSource('heat', { type:'geojson', data: geojson });
+                m.addLayer({ id:'heat-layer', type:'heatmap', source:'heat', paint:{
+                  'heatmap-radius': 40, 'heatmap-opacity': 0.75,
+                  'heatmap-color': ['interpolate',['linear'],['heatmap-density'], 0,'#1AB6B9', 0.4,'#669EC4', 0.7,'#FF6B6B', 1,'#FF3B3B' ]
+                }});
+              } else { (m.getSource('heat') as any).setData(geojson); }
+            }, [geojson]);
+            useEffect(() => {
+              const m = mapRef.current; if (!m) return;
+              alerts.forEach(a => {
+                const id = `alert-${a.id}`;
+                if (!m.getSource(id)) {
+                  m.addSource(id, { type:'geojson', data:{type:'FeatureCollection', features:[{type:'Feature', geometry:{type:'Point', coordinates:[a.longitude, a.latitude]}, properties:a}]}});
+                  m.addLayer({ id:`${id}-circle`, type:'circle', source:id, paint:{
+                    'circle-radius': a.radius_m / 2,
+                    'circle-color': a.severity==='high' ? '#FF6B6B' : (a.severity==='medium' ? '#FFC857' : '#1AB6B9'),
+                    'circle-opacity': 0.2, 'circle-stroke-color':'#fff','circle-stroke-width':1
+                  }});
+                }
+              })
+            }, [alerts]);
+            return <div className="map" ref={containerRef} style={{width:'100%', height:'100%'}}/>;
+          }
+          EOF
+
+          # dashboard/src/AlertsPanel.tsx
+          cat > dashboard/src/AlertsPanel.tsx <<'EOF'
+          import React, { useState } from 'react';
+          import { postAlert } from './api';
+          export default function AlertsPanel({ pickPoint }:{ pickPoint:(cb:(lat:number,lng:number)=>void)=>void }){
+            const [center, setCenter] = useState<{lat:number,lng:number}|null>(null);
+            const [radius, setRadius] = useState(300);
+            const [type, setType] = useState('advisory');
+            const [severity, setSeverity] = useState('info');
+            const [hours, setHours] = useState(2);
+            const [message, setMessage] = useState('');
+            function handlePick(){ pickPoint((lat,lng)=> setCenter({lat,lng})); }
+            async function submit(){
+              if(!center) return alert('Pick a map point');
+              const starts_at = new Date().toISOString();
+              const ends_at = new Date(Date.now()+hours*3600*1000).toISOString();
+              const payload = { type, latitude:center.lat, longitude:center.lng, radius_m:radius, starts_at, ends_at, severity, message };
+              const res = await postAlert(payload);
+              if(res.id) { alert('Alert created'); setCenter(null); setMessage(''); }
+            }
+            return (
+              <div className="card">
+                <div style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}>
+                  <h3>Create Alert</h3>
+                  <button onClick={handlePick}>Pick on map</button>
+                </div>
+                <div className="label">Center: {center ? `${center.lat.toFixed(4)}, ${center.lng.toFixed(4)}` : 'not set'}</div>
+                <div style={{display:'grid', gap:8, gridTemplateColumns:'1fr 1fr'}}>
+                  <label>Type <select value={type} onChange={e=>setType(e.target.value)}><option>advisory</option><option>closure</option><option>safety</option></select></label>
+                  <label>Severity <select value={severity} onChange={e=>setSeverity(e.target.value)}><option>info</option><option>medium</option><option>high</option></select></label>
+                  <label>Radius (m) <input type="number" value={radius} onChange={e=>setRadius(parseInt(e.target.value))}/></label>
+                  <label>Duration (h) <input type="number" value={hours} onChange={e=>setHours(parseInt(e.target.value))}/></label>
+                </div>
+                <label>Message <input value={message} onChange={e=>setMessage(e.target.value)} placeholder="e.g., Avoid Gate A between 3–5pm"/></label>
+                <div style={{marginTop:10, display:'flex', gap:8}}>
+                  <button className="primary" onClick={submit}>Publish</button>
+                </div>
+              </div>
+            )
+          }
+          EOF
+
+          # dashboard/src/POITable.tsx
+          cat > dashboard/src/POITable.tsx <<'EOF'
+          import React from 'react';
+          export default function POITable({ pois }:{ pois:any[] }){
+            return (
+              <div className="card">
+                <h3>Attractions</h3>
+                <table className="table">
+                  <thead><tr><th>Name</th><th>Wait</th><th>Best time (next)</th></tr></thead>
+                  <tbody>
+                    {pois.map(p=>{
+                      const bt = p.best_times?.[0];
+                      return (
+                        <tr key={p.id}>
+                          <td>{p.name}</td>
+                          <td>{p.latest_wait? `${p.latest_wait.wait_min} min`:'—'}</td>
+                          <td>{bt ? new Date(bt.start_ts).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}) : '—'}</td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )
+          }
+          EOF
+
+          # dashboard/src/SOSCard.tsx
+          cat > dashboard/src/SOSCard.tsx <<'EOF'
+          import React, { useState } from 'react';
+          const API = (import.meta as any).env.VITE_API_URL || 'http://localhost:8000';
+          export default function SOSCard(){
+            const [nearest, setNearest] = useState<any[]|null>(null);
+            const [loading, setLoading] = useState(false);
+            const [error, setError] = useState<string|null>(null);
+            async function useMyLocation(){
+              setError(null);
+              if (!navigator.geolocation) { setError('Geolocation not supported'); return; }
+              setLoading(true);
+              navigator.geolocation.getCurrentPosition(async (pos) => {
+                try {
+                  const { latitude, longitude } = pos.coords;
+                  const res = await fetch(`${API}/sos/nearest?lat=${latitude}&lng=${longitude}&k=3`);
+                  setNearest(await res.json());
+                } catch (e:any) { setError('Failed to fetch SOS centers'); }
+                finally { setLoading(false); }
+              }, (err)=>{ setLoading(false); setError(err.message||'Location permission denied'); }, { enableHighAccuracy:true, timeout:10000 });
+            }
+            return (
+              <div className="card">
+                <h3>SOS • Nearest help</h3>
+                <button className="primary" onClick={useMyLocation} disabled={loading}>
+                  {loading ? 'Locating…' : 'Use my location'}
+                </button>
+                {error && <div style={{color:'#FF6B6B', marginTop:8}}>{error}</div>}
+                {nearest && (
+                  <ul style={{marginTop:10, paddingLeft:16}}>
+                    {nearest.map((c:any)=>(
+                      <li key={c.id} style={{marginBottom:6}}>
+                        <strong>{c.name}</strong> — {c.type} • {c.dist_km.toFixed(2)} km<br/>
+                        {c.phone ? <span className="label">Phone: {c.phone}</span> : null}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {!nearest && !loading && <div className="label" style={{marginTop:8}}>Tap “Use my location” to fetch nearest police/hospital/help desks.</div>}
+              </div>
+            )
+          }
+          EOF
+
+          # dashboard/src/App.tsx
+          cat > dashboard/src/App.tsx <<'EOF'
+          import React, { useEffect, useRef, useState } from 'react';
+          import MapView from './MapView';
+          import AlertsPanel from './AlertsPanel';
+          import POITable from './POITable';
+          import SOSCard from './SOSCard';
+          import { getHeat, getPOIs, getAlerts } from './api';
+
+          export default function App(){
+            const [bounds, setBounds] = useState('77.54,12.94,77.65,12.99');
+            const [geojson, setGeojson] = useState<any>(null);
+            const [pois, setPois] = useState<any[]>([]);
+            const [alerts, setAlerts] = useState<any[]>([]);
+            const [h, setH] = useState(0);
+
+            useEffect(()=>{ getPOIs().then(setPois); refreshAlerts(); const id=setInterval(refreshAlerts, 15000); return ()=>clearInterval(id); },[]);
+            useEffect(()=>{ refreshHeat(); const id=setInterval(refreshHeat, 5000); return ()=>clearInterval(id); },[bounds, h]);
+
+            async function refreshHeat(){ setGeojson(await getHeat(bounds, h)); }
+            async function refreshAlerts(){ setAlerts(await getAlerts()); }
+
+            const pickCb = useRef<((lat:number,lng:number)=>void)|null>(null);
+            function pickPoint(cb:(lat:number,lng:number)=>void){ pickCb.current = cb; }
+            function onMapClick(lat:number,lng:number){ pickCb.current && pickCb.current(lat,lng); pickCb.current=null; }
+
+            return (
+              <>
+                <div className="header">
+                  <div className="brand">TourPulse • SIH PS-20005</div>
+                  <div style={{marginLeft:'auto', display:'flex', gap:8, alignItems:'center'}}>
+                    <span className="label">View</span>
+                    <select value={h} onChange={e=>setH(parseInt(e.target.value))}>
+                      <option value={0}>Now</option><option value={2}>+2h</option><option value={4}>+4h</option>
+                      <option value={6}>+6h</option><option value={8}>+8h</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="layout">
+                  <div className="sidebar">
+                    <div className="kpis">
+                      <div className="kpi"><div className="label">Forecast</div><div>{h===0?'Now':`+${h}h`}</div></div>
+                      <div className="kpi"><div className="label">Active alerts</div><div>{alerts.length}</div></div>
+                    </div>
+                    <AlertsPanel pickPoint={pickPoint}/>
+                    <POITable pois={pois}/>
+                    <SOSCard/>
+                    <div className="card"><div className="label">Tip</div>Click “Pick on map” then tap map to set alert center.</div>
+                  </div>
+                  <MapView geojson={geojson} alerts={alerts} onBoundsChange={setBounds} onMapClick={onMapClick}/>
+                </div>
+              </>
+            )
+          }
+          EOF
+
+          # dashboard/Dockerfile
+          cat > dashboard/Dockerfile <<'EOF'
+          FROM node:20-alpine as build
+          WORKDIR /app
+          COPY package.json package-lock.json* ./
+          RUN npm ci || npm i
+          COPY . .
+          ARG VITE_API_URL
+          ENV VITE_API_URL=$VITE_API_URL
+          RUN npm run build
+          FROM nginx:1.27-alpine
+          COPY --from=build /app/dist /usr/share/nginx/html
+          EXPOSE 80
+          EOF
+
+          # .github/workflows/ci-cd.yml
+          cat > .github/workflows/ci-cd.yml <<'EOF'
+          name: CI-CD
+          on:
+            push: { branches: [ main ] }
+            pull_request: {}
+          jobs:
+            deploy-dashboard-vercel:
+              if: ${{ secrets.VERCEL_TOKEN != '' }}
+              runs-on: ubuntu-latest
+              steps:
+                - uses: actions/checkout@v4
+                - run: npm ci
+                  working-directory: dashboard
+                - run: npm run build
+                  working-directory: dashboard
+                  env: { VITE_API_URL: ${{ secrets.VITE_API_URL }} }
+                - name: Deploy to Vercel
+                  run: npx vercel deploy --prod --token ${{ secrets.VERCEL_TOKEN }} --yes
+                  working-directory: dashboard
+          EOF
+
+          # infra/render.yaml
+          cat > infra/render.yaml <<'EOF'
+          services:
+            - type: web
+              name: tourpulse-api
+              env: docker
+              plan: free
+              repo: https://github.com/Kaveesh-Verma/SmartTouristMonitoringSystem
+              dockerfilePath: services/api/Dockerfile
+              envVars:
+                - key: DB_URL
+                  fromService:
+                    type: pserv
+                    name: tourpulse-db
+                    property: connectionString
+                - key: PORT
+                  value: "10000"
+                - key: CORS_ORIGINS
+                  value: "*"
+              autoDeploy: true
+
+            - type: worker
+              name: tourpulse-simulator
+              env: docker
+              plan: free
+              repo: https://github.com/Kaveesh-Verma/SmartTouristMonitoringSystem
+              dockerfilePath: services/simulator/Dockerfile
+              envVars:
+                - key: DB_URL
+                  fromService:
+                    type: pserv
+                    name: tourpulse-db
+                    property: connectionString
+              autoDeploy: true
+
+            - type: worker
+              name: tourpulse-forecast
+              env: docker
+              plan: free
+              repo: https://github.com/Kaveesh-Verma/SmartTouristMonitoringSystem
+              dockerfilePath: services/forecast/Dockerfile
+              envVars:
+                - key: DB_URL
+                  fromService:
+                    type: pserv
+                    name: tourpulse-db
+                    property: connectionString
+              autoDeploy: true
+
+          databases:
+            - name: tourpulse-db
+              plan: free
+          EOF
+
+          # README.md
+          cat > README.md <<'EOF'
+          # TourPulse (SIH PS-20005) — Smart Tourist Monitoring
+
+          Stack:
+          - Backend: FastAPI + Postgres (Render)
+          - Workers: Simulator + Forecast (Render)
+          - Dashboard: React + Vite + MapLibre (Vercel)
+          - Local dev: Docker Compose
+
+          Quickstart (local)
+          - docker compose -f infra/docker-compose.yml up -d
+          - API: http://localhost:8000/docs
+          - Dashboard: http://localhost:5173
+
+          Deploy
+          - Backend on Render: New → Blueprint → paste infra/render.yaml repo URL → Apply.
+          - Dashboard on Vercel: Import repo → Root: dashboard → Build: npm run build → Output: dist → Env VITE_API_URL=<Render API URL>.
+
+          Notes
+          - Free-tier Render may sleep; first load can take ~30–60s.
+          - CORS: set CORS_ORIGINS on Render API to your Vercel domain.
+          EOF
+
+      - name: Create PR
+        uses: peter-evans/create-pull-request@v6
+        with:
+          branch: bootstrap/scaffold
+          title: "Bootstrap TourPulse stack"
+          commit-message: "chore: bootstrap FastAPI API, Simulator, Forecast, Dashboard, CI"
+          body: "This PR scaffolds the full stack and CI for TourPulse (SIH PS-20005)."
